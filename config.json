@@ -1,0 +1,8 @@
+{
+  "model": "qwen2.5-1.5b-instruct-q4_k_m.gguf",
+  "port": 8080,
+  "ctx_size": 4096,
+  "threads": 0,
+  "models_max": 1,
+  "extra_args": ["-fa", "on", "--cache-type-k", "q8_0", "--cache-type-v", "q8_0"]
+}
