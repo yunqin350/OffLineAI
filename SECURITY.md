@@ -1,21 +1,32 @@
-# Security Policy
+# 安全政策
 
-## Supported Versions
+## 支持的版本
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+| 版本 | 是否支持安全更新 |
+| --- | --- |
+| v1.1.3 | :white_check_mark: |
+| < v1.1.3 | :x: 建议更新到最新版本 |
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+## 报告漏洞
 
-## Reporting a Vulnerability
+如果你发现安全问题，请通过 GitHub 仓库的 **Security → Advisories → Report a vulnerability** 私密报告，不要直接公开在 Issue 中。
 
-Use this section to tell people how to report a vulnerability.
+报告时请尽量说明：
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+- 受影响的版本（电脑版 / U盘便携版）；
+- 复现步骤与影响范围；
+- 如有必要，附上脱敏后的日志片段。
+
+请勿在 Issue、截图或日志中公开以下内容：
+
+- `cloud.json` 中的在线模型 API Key；
+- 个人目录路径、用户名、设备指纹或浏览器 Cookie；
+- 本地模型对话内容与个人文件；
+- Android 签名密钥（`.jks` / `.keystore`）或正式签名证书。
+
+## 数据与隐私说明
+
+- 离线模型推理完全在本机执行，不上传对话内容；
+- 在线模型请求由本机 Hub 转发至你配置的 API 服务商，API Key 仅保存在本机 `cloud.json`，该文件已加入 `.gitignore`；
+- 诊断信息、日志、缓存、用户插件与模型权重均属于本地运行数据，不进入版本库；
+- 安装包不包含 `cloud.json`、`panel.json`、`logs/`、`cache/`、`webui/hub-config.js`、GGUF 模型权重或 Android 签名密钥。

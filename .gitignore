@@ -1,17 +1,26 @@
-# OffLineAI — 本地/运行时文件（请勿提交）
+# OffLineAI — 本地运行数据与用户隐私文件（请勿提交）
 /cloud.json
 /panel.json
 /logs/
 /cache/
 /webui/hub-config.js
+/plugins/
 /offline ai.exe
-/app/
-/llama/
 /dist/
+/stage-pc/
+/stage-usb/
 /models/*.gguf
 /models/*.bin
 /models/*.download
 /models/*.part
+
+# Android 签名密钥与构建产物
+/android/签名密钥/
+/android/**/*.jks
+/android/**/*.keystore
+/android/**/build/
+/android/**/*.apk
+
 
 # Inno Setup 输出
 /installer/out*/

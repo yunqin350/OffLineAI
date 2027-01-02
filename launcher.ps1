@@ -218,18 +218,18 @@ if (-not (Test-Path -LiteralPath $ModelsDir)) {
 }
 if (-not (Test-Path -LiteralPath $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir | Out-Null }
 
-# 已有实例在运行则直接打开面板
+# 已有实例在运行则直接打开界面
 $oldPid = Get-ServerPid
 if (Test-OurProcess $oldPid) {
     $oldPort = Get-ServerPort
     if ($oldPort -gt 0) {
-        Say "offline ai 服务已在运行（PID $oldPid，端口 $oldPort），直接打开面板。"
+        Say "offline ai 服务已在运行（PID $oldPid，端口 $oldPort），直接打开界面。"
         if (-not $NoBrowser) { Start-Process "http://127.0.0.1:$oldPort/" }
         exit 0
     }
 }
 
-# 没有面板进程在跑：清掉上一次遗留的本机服务地址文件（面板启动后会重新写入）
+# 没有界面进程在跑：清掉上一次遗留的本机服务地址文件（界面启动后会重新写入）
 Remove-Item -LiteralPath $HubJs -Force -ErrorAction SilentlyContinue
 
 $free = Get-FreeMemGB
@@ -257,13 +257,13 @@ $modelsMax = [int]$cfg.models_max
 if ($modelsMax -le 0) { $modelsMax = 1 }
 
 $argList = @(
-    '--models-dir', $ModelsDir,
+    '--models-dir', ('"' + $ModelsDir + '"'),
     '--models-max', [string]$modelsMax,
     '--host', '127.0.0.1',
     '--port', [string]$port,
     '--ctx-size', [string]$cfg.ctx_size
 )
-if (Test-Path -LiteralPath (Join-Path $WebUiDir 'index.html')) { $argList += @('--path', $WebUiDir) }
+if (Test-Path -LiteralPath (Join-Path $WebUiDir 'index.html')) { $argList += @('--path', ('"' + $WebUiDir + '"')) }
 if ($cfg.threads -gt 0) { $argList += @('-t', [string]$cfg.threads) }
 if ($cfg.extra_args.Count -gt 0) { $argList += $cfg.extra_args }
 
