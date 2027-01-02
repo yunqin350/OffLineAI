@@ -1,4 +1,5 @@
-using System;
+﻿using System;
+using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -52,7 +53,22 @@ namespace PocketAI
         private readonly JavaScriptSerializer js = new JavaScriptSerializer();
         private readonly ConcurrentDictionary<string, DownloadJob> downloads = new ConcurrentDictionary<string, DownloadJob>(StringComparer.OrdinalIgnoreCase);
         private readonly object cloudLock = new object();
+        private readonly object panelLock = new object();
+        private readonly object logExportLock = new object();
+        private string lastLogExportPath = "";
+        private readonly PluginManager pluginManager;
         private readonly object sysCacheLock = new object();
+        private readonly object updateLock = new object();
+        private Dictionary<string, object> updateLatest = null;
+        private volatile string updatePhase = "idle";
+        private long updateDownloaded = 0;
+        private long updateTotal = 0;
+        private string updateError = "";
+        private string updateInstallerPath = "";
+        private string updateVersionText = "";
+        private string updateAssetName = "";
+        private string updateMessage = "";
+        public Action ExitRequested;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct MEMORYSTATUSEX
@@ -77,6 +93,7 @@ namespace PocketAI
             this.modelsDir = Path.Combine(appDir, "models");
             this.catalogPath = Path.Combine(modelsDir, "catalog.json");
             this.cloudPath = Path.Combine(appDir, "cloud.json");
+            this.pluginManager = new PluginManager(appDir);
             js.MaxJsonLength = 16 * 1024 * 1024;
             js.RecursionLimit = 100;
             try
@@ -245,7 +262,92 @@ namespace PocketAI
             {
                 if (m == "GET" && p == "/api/health")
                 {
-                    SendJson(req.Raw, 200, D("ok", true, "app", "OffLineAI", "version", "2.0", "hubPort", port));
+                    SendJson(req.Raw, 200, D("ok", true, "app", "OffLineAI", "version", AppInfo.Version, "edition", AppInfo.Edition, "editionName", AppInfo.EditionName, "hubPort", port));
+                    return;
+                }
+                if (m == "GET" && p == "/api/update/check")
+                {
+                    HandleUpdateCheck(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/update/download")
+                {
+                    HandleUpdateDownload(req);
+                    return;
+                }
+                if (m == "GET" && p == "/api/update/status")
+                {
+                    SendJson(req.Raw, 200, BuildUpdateStatus());
+                    return;
+                }
+                if (m == "POST" && p == "/api/update/apply")
+                {
+                    HandleUpdateApply(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/app/exit")
+                {
+                    HandleAppExit(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/app/restart")
+                {
+                    HandleAppRestart(req);
+                    return;
+                }
+                if (m == "GET" && p == "/api/plugins")
+                {
+                    SendJson(req.Raw, 200, D("ok", true, "plugins", pluginManager.List()));
+                    return;
+                }
+                if (m == "POST" && p == "/api/plugins/import")
+                {
+                    HandlePluginImport(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/plugins/github")
+                {
+                    HandlePluginGithub(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/plugins/delete")
+                {
+                    HandlePluginDelete(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/plugins/toggle")
+                {
+                    HandlePluginToggle(req);
+                    return;
+                }
+                if (m == "GET" && p == "/api/memory")
+                {
+                    HandleMemory(req);
+                    return;
+                }
+                if (m == "GET" && p == "/api/logs/preview")
+                {
+                    HandleLogsPreview(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/logs/export")
+                {
+                    HandleLogsExport(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/logs/reveal")
+                {
+                    HandleLogsReveal(req);
+                    return;
+                }
+                if (m == "GET" && p == "/api/default-model")
+                {
+                    HandleDefaultModelGet(req);
+                    return;
+                }
+                if (m == "POST" && p == "/api/default-model")
+                {
+                    HandleDefaultModelSave(req);
                     return;
                 }
                 if (m == "GET" && p == "/api/system")
@@ -330,6 +432,388 @@ namespace PocketAI
             catch (Exception) { throw new HubException(400, "请求内容不是有效的 JSON"); }
         }
 
+        /* ---------------- 版本检查与更新 ---------------- */
+
+        private static int[] ParseVersion(string s)
+        {
+            if (s == null) return new int[] { 0, 0, 0, 0 };
+            s = s.Trim();
+            if (s.StartsWith("v", StringComparison.OrdinalIgnoreCase)) s = s.Substring(1);
+            int cut = s.IndexOfAny(new char[] { '-', '+', ' ' });
+            if (cut >= 0) s = s.Substring(0, cut);
+            string[] parts = s.Split('.');
+            int[] v = new int[] { 0, 0, 0, 0 };
+            for (int i = 0; i < parts.Length && i < 4; i++)
+            {
+                int n = 0;
+                int.TryParse(parts[i], out n);
+                v[i] = n;
+            }
+            return v;
+        }
+
+        private static int CompareVersions(string a, string b)
+        {
+            int[] va = ParseVersion(a);
+            int[] vb = ParseVersion(b);
+            for (int i = 0; i < 4; i++)
+            {
+                if (va[i] != vb[i]) return va[i] < vb[i] ? -1 : 1;
+            }
+            return 0;
+        }
+
+        private string UpdateApiUrl()
+        {
+            string env = "";
+            try { env = Environment.GetEnvironmentVariable("OFFLINEAI_UPDATE_API") ?? ""; } catch (Exception) { }
+            if (env.Trim().Length > 0) return env.Trim();
+            return AppInfo.ReleaseApiUrl;
+        }
+
+        private Dictionary<string, object> FetchLatestRelease()
+        {
+            HttpWebRequest hreq = (HttpWebRequest)WebRequest.Create(UpdateApiUrl());
+            hreq.Method = "GET";
+            hreq.UserAgent = "OffLineAI-Updater/" + AppInfo.Version + " (" + AppInfo.Edition + ")";
+            hreq.Accept = "application/vnd.github+json";
+            hreq.Timeout = 8000;
+            hreq.ReadWriteTimeout = 8000;
+            hreq.AllowAutoRedirect = true;
+            hreq.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
+            using (HttpWebResponse resp = (HttpWebResponse)hreq.GetResponse())
+            using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            {
+                string text = sr.ReadToEnd();
+                Dictionary<string, object> rel = js.DeserializeObject(text) as Dictionary<string, object>;
+                if (rel == null) throw new Exception("更新服务器返回了无法识别的数据");
+                return rel;
+            }
+        }
+
+        private void HandleUpdateCheck(HttpReq req)
+        {
+            try
+            {
+                Dictionary<string, object> rel = FetchLatestRelease();
+                string tag = ToStr(rel.ContainsKey("tag_name") ? rel["tag_name"] : "");
+                string latest = tag.Trim();
+                if (latest.StartsWith("v", StringComparison.OrdinalIgnoreCase)) latest = latest.Substring(1);
+                string releaseUrl = ToStr(rel.ContainsKey("html_url") ? rel["html_url"] : "");
+                string notes = ToStr(rel.ContainsKey("body") ? rel["body"] : "");
+                string publishedAt = ToStr(rel.ContainsKey("published_at") ? rel["published_at"] : "");
+                bool hasUpdate = latest.Length > 0 && CompareVersions(latest, AppInfo.Version) > 0;
+                string assetName = "", assetUrl = "";
+                long assetSize = 0;
+                object rawAssets = rel.ContainsKey("assets") ? rel["assets"] : null;
+                IEnumerable assets = rawAssets as IEnumerable;
+                if (assets != null && !(rawAssets is string))
+                {
+                    foreach (object ao in assets)
+                    {
+                        Dictionary<string, object> ad = ao as Dictionary<string, object>;
+                        if (ad == null) continue;
+                        string an = ToStr(ad.ContainsKey("name") ? ad["name"] : "");
+                        if (an.Equals(AppInfo.UpdateAsset, StringComparison.OrdinalIgnoreCase))
+                        {
+                            assetName = an;
+                            assetUrl = ToStr(ad.ContainsKey("browser_download_url") ? ad["browser_download_url"] : "");
+                            assetSize = ToLong(ad.ContainsKey("size") ? ad["size"] : 0);
+                            break;
+                        }
+                    }
+                    if (assetUrl.Length == 0 && AppInfo.Edition == "pc")
+                    {
+                        // 兼容旧版通用安装包名称
+                        foreach (object ao in assets)
+                        {
+                            Dictionary<string, object> ad = ao as Dictionary<string, object>;
+                            if (ad == null) continue;
+                            string an = ToStr(ad.ContainsKey("name") ? ad["name"] : "");
+                            if (an.Equals("OffLineAI-Setup.exe", StringComparison.OrdinalIgnoreCase))
+                            {
+                                assetName = an;
+                                assetUrl = ToStr(ad.ContainsKey("browser_download_url") ? ad["browser_download_url"] : "");
+                                assetSize = ToLong(ad.ContainsKey("size") ? ad["size"] : 0);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Dictionary<string, object> info = D(
+                    "version", latest,
+                    "tag", tag,
+                    "releaseUrl", releaseUrl,
+                    "notes", notes,
+                    "publishedAt", publishedAt,
+                    "assetName", assetName,
+                    "assetUrl", assetUrl,
+                    "assetSize", assetSize,
+                    "hasUpdate", hasUpdate
+                );
+                lock (updateLock) { updateLatest = info; }
+                SendJson(req.Raw, 200, D(
+                    "ok", true,
+                    "currentVersion", AppInfo.Version,
+                    "edition", AppInfo.Edition,
+                    "editionName", AppInfo.EditionName,
+                    "latestVersion", latest,
+                    "hasUpdate", hasUpdate,
+                    "assetName", assetName,
+                    "assetSize", assetSize,
+                    "downloadable", assetUrl.Length > 0,
+                    "releaseUrl", releaseUrl,
+                    "notes", notes
+                ));
+            }
+            catch (WebException wex)
+            {
+                SendJson(req.Raw, 502, Msg("无法连接更新服务器，请检查网络后重试。（" + wex.Message + "）"));
+            }
+            catch (Exception ex)
+            {
+                SendJson(req.Raw, 502, Msg("检查更新失败：" + ex.Message));
+            }
+        }
+
+        private void HandleUpdateDownload(HttpReq req)
+        {
+            Dictionary<string, object> info = null;
+            lock (updateLock) { info = updateLatest; }
+            if (info == null) throw new HubException(409, "请先检查更新");
+            bool has = info.ContainsKey("hasUpdate") && info["hasUpdate"] is bool && (bool)info["hasUpdate"];
+            string assetUrl = ToStr(info.ContainsKey("assetUrl") ? info["assetUrl"] : "");
+            string assetName = ToStr(info.ContainsKey("assetName") ? info["assetName"] : "");
+            if (!has) throw new HubException(409, "当前已是最新版本，无需更新");
+            if (assetUrl.Length == 0) throw new HubException(409, "新版本暂未提供当前版本的安装包");
+            string ver = ToStr(info.ContainsKey("version") ? info["version"] : "");
+            lock (updateLock)
+            {
+                if (updatePhase == "downloading" || updatePhase == "ready" || updatePhase == "applying")
+                {
+                    SendJson(req.Raw, 200, D("ok", true, "already", true));
+                    return;
+                }
+                updatePhase = "downloading";
+                updateDownloaded = 0;
+                updateTotal = info.ContainsKey("assetSize") ? ToLong(info["assetSize"]) : 0;
+                updateError = "";
+                updateVersionText = ver;
+                updateAssetName = assetName;
+                updateInstallerPath = "";
+                updateMessage = "正在下载更新…";
+            }
+            Thread t = new Thread(delegate() { UpdateDownloadThread(assetUrl, assetName, ver); });
+            t.IsBackground = true;
+            t.Start();
+            SendJson(req.Raw, 200, D("ok", true));
+        }
+
+        private void UpdateDownloadThread(string url, string assetName, string version)
+        {
+            string tmpDir = Path.Combine(Path.GetTempPath(), "offlineai-update");
+            string finalPath = Path.Combine(tmpDir, "OffLineAI-" + AppInfo.Edition + "-" + version + "-" + assetName);
+            string partPath = finalPath + ".download";
+            try
+            {
+                Directory.CreateDirectory(tmpDir);
+                try { if (File.Exists(partPath)) File.Delete(partPath); } catch (Exception) { }
+                HttpWebRequest hreq = (HttpWebRequest)WebRequest.Create(url);
+                hreq.Method = "GET";
+                hreq.UserAgent = "OffLineAI-Updater/" + AppInfo.Version;
+                hreq.Timeout = 20000;
+                hreq.ReadWriteTimeout = 30000;
+                hreq.AllowAutoRedirect = true;
+                using (HttpWebResponse resp = (HttpWebResponse)hreq.GetResponse())
+                using (Stream rs = resp.GetResponseStream())
+                using (FileStream fs = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                {
+                    long total = resp.ContentLength;
+                    if (total > 0) { lock (updateLock) { updateTotal = total; } }
+                    byte[] buf = new byte[64 * 1024];
+                    long got = 0;
+                    int n;
+                    while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        fs.Write(buf, 0, n);
+                        got += n;
+                        lock (updateLock) { updateDownloaded = got; }
+                    }
+                }
+                try { if (File.Exists(finalPath)) File.Delete(finalPath); } catch (Exception) { }
+                File.Move(partPath, finalPath);
+                lock (updateLock)
+                {
+                    updateInstallerPath = finalPath;
+                    updateDownloaded = updateTotal > 0 ? updateTotal : new FileInfo(finalPath).Length;
+                    updatePhase = "ready";
+                    updateMessage = "下载完成，正在启动安装程序…";
+                }
+            }
+            catch (Exception ex)
+            {
+                try { if (File.Exists(partPath)) File.Delete(partPath); } catch (Exception) { }
+                lock (updateLock)
+                {
+                    updatePhase = "error";
+                    updateError = "下载更新失败：" + ex.Message;
+                    updateMessage = "";
+                }
+            }
+        }
+
+        private Dictionary<string, object> BuildUpdateStatus()
+        {
+            lock (updateLock)
+            {
+                int percent = updateTotal > 0 ? (int)Math.Min(100, updateDownloaded * 100 / updateTotal) : 0;
+                return D("ok", true, "phase", updatePhase, "downloaded", updateDownloaded, "total", updateTotal,
+                    "percent", percent, "version", updateVersionText, "error", updateError,
+                    "message", updateMessage, "assetName", updateAssetName);
+            }
+        }
+
+        private void HandleUpdateApply(HttpReq req)
+        {
+            string installer = "";
+            lock (updateLock)
+            {
+                if (updatePhase != "ready" || string.IsNullOrEmpty(updateInstallerPath) || !File.Exists(updateInstallerPath))
+                    throw new HubException(409, "更新尚未下载完成");
+                installer = updateInstallerPath;
+                updatePhase = "applying";
+                updateMessage = "正在安装更新…";
+            }
+            try
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "offlineai-update");
+                Directory.CreateDirectory(dir);
+                string ps1 = Path.Combine(dir, "apply-update.ps1");
+                string exePath = Path.Combine(appDir, "offline ai.exe");
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("Start-Sleep -Seconds 2");
+                sb.AppendLine("try { Start-Process -FilePath '" + installer.Replace("'", "''") + "' -ArgumentList '/SILENT','/NORESTART' -Wait } catch { }");
+                sb.AppendLine("try { Start-Process -FilePath '" + exePath.Replace("'", "''") + "' } catch { }");
+                File.WriteAllText(ps1, sb.ToString(), new UTF8Encoding(true));
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "powershell.exe";
+                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                lock (updateLock) { updatePhase = "ready"; updateError = "无法启动更新程序：" + ex.Message; }
+                throw new HubException(500, "无法启动更新程序：" + ex.Message);
+            }
+            SendJson(req.Raw, 200, D("ok", true, "message", "正在安装更新，程序即将退出并重新启动"));
+            Thread.Sleep(400);
+            Action cb = ExitRequested;
+            if (cb != null) { try { cb(); } catch (Exception) { } }
+        }
+
+        private void HandleAppExit(HttpReq req)
+        {
+            SendJson(req.Raw, 200, D("ok", true));
+            Thread.Sleep(250);
+            Action cb = ExitRequested;
+            if (cb != null) { try { cb(); } catch (Exception) { } }
+        }
+
+        private void HandleAppRestart(HttpReq req)
+        {
+            string exe = "";
+            try { exe = Process.GetCurrentProcess().MainModule.FileName; } catch (Exception) { exe = Path.Combine(appDir, "offline ai.exe"); }
+            int pid = Process.GetCurrentProcess().Id;
+            try
+            {
+                string dir = Path.Combine(Path.GetTempPath(), "offlineai-restart");
+                Directory.CreateDirectory(dir);
+                string ps1 = Path.Combine(dir, "restart-" + Guid.NewGuid().ToString("N") + ".ps1");
+                StringBuilder sb = new StringBuilder();
+                sb.AppendLine("$ErrorActionPreference = 'SilentlyContinue'");
+                sb.AppendLine("try { Wait-Process -Id " + pid + " -Timeout 15 } catch { }");
+                sb.AppendLine("Start-Sleep -Milliseconds 300");
+                sb.AppendLine("try { Start-Process -FilePath '" + exe.Replace("'", "''") + "' -WorkingDirectory '" + appDir.Replace("'", "''") + "' } catch { }");
+                File.WriteAllText(ps1, sb.ToString(), new UTF8Encoding(true));
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = "powershell.exe";
+                psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"" + ps1 + "\"";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                Process.Start(psi);
+            }
+            catch (Exception ex)
+            {
+                throw new HubException(500, "无法启动重启：" + ex.Message);
+            }
+            SendJson(req.Raw, 200, D("ok", true));
+            Thread.Sleep(250);
+            Action cb = ExitRequested;
+            if (cb != null) { try { cb(); } catch (Exception) { } }
+        }
+
+        /* ---------------- 插件文件管理 ---------------- */
+
+        private string PluginFileNameFromReq(HttpReq req)
+        {
+            string name = "";
+            string qv;
+            if (req.Query.TryGetValue("name", out qv)) name = qv;
+            if (string.IsNullOrEmpty(name))
+            {
+                string hv;
+                if (req.Headers.TryGetValue("x-file-name", out hv))
+                {
+                    try { name = Uri.UnescapeDataString(hv); } catch (Exception) { name = hv; }
+                }
+            }
+            return Path.GetFileName((name ?? "").Replace('\\', '/')).Trim();
+        }
+
+        private void HandlePluginImport(HttpReq req)
+        {
+            string name = PluginFileNameFromReq(req);
+            if (name.Length == 0) name = "plugin.zip";
+            Dictionary<string, object> plugin = pluginManager.ImportUpload(name, req.Reader, req.ContentLength);
+            SendJson(req.Raw, 200, D("ok", true, "plugin", plugin));
+        }
+
+        private void HandlePluginGithub(HttpReq req)
+        {
+            Dictionary<string, object> body = ReadJsonBody(req);
+            string repo = ToStr(body.ContainsKey("repo") ? body["repo"] : null).Trim();
+            if (repo.Length == 0) throw new HubException(400, "请输入 GitHub 仓库名，例如 owner/repo");
+            Dictionary<string, object> plugin = pluginManager.ImportGithub(repo);
+            SendJson(req.Raw, 200, D("ok", true, "plugin", plugin));
+        }
+
+        private void HandlePluginDelete(HttpReq req)
+        {
+            Dictionary<string, object> body = ReadJsonBody(req);
+            string id = ToStr(body.ContainsKey("id") ? body["id"] : null).Trim();
+            if (id.Length == 0) throw new HubException(400, "缺少插件 ID");
+            pluginManager.Delete(id);
+            SendJson(req.Raw, 200, D("ok", true));
+        }
+
+        private void HandlePluginToggle(HttpReq req)
+        {
+            Dictionary<string, object> body = ReadJsonBody(req);
+            string id = ToStr(body.ContainsKey("id") ? body["id"] : null).Trim();
+            if (id.Length == 0) throw new HubException(400, "缺少插件 ID");
+            bool enabled = true;
+            if (body.ContainsKey("enabled") && body["enabled"] != null)
+            {
+                object raw = body["enabled"];
+                if (raw is bool) enabled = (bool)raw;
+                else if (string.Equals(ToStr(raw), "false", StringComparison.OrdinalIgnoreCase)) enabled = false;
+            }
+            Dictionary<string, object> plugin = pluginManager.Toggle(id, enabled);
+            SendJson(req.Raw, 200, D("ok", true, "plugin", plugin));
+        }
+
         /* ---------------- 硬件信息 ---------------- */
 
         private Dictionary<string, object> BuildSystemInfo()
@@ -397,6 +881,230 @@ namespace PocketAI
                 "diskFreeGB", diskGb,
                 "hubPort", port
             );
+        }
+
+        private void HandleMemory(HttpReq req)
+        {
+            double totalGb = 0, availGb = 0;
+            int loadPct = -1;
+            try
+            {
+                MEMORYSTATUSEX mem = new MEMORYSTATUSEX();
+                mem.dwLength = (uint)Marshal.SizeOf(typeof(MEMORYSTATUSEX));
+                if (GlobalMemoryStatusEx(ref mem))
+                {
+                    totalGb = Math.Round(mem.ullTotalPhys / 1073741824.0, 2);
+                    availGb = Math.Round(mem.ullAvailPhys / 1073741824.0, 2);
+                    loadPct = (int)mem.dwMemoryLoad;
+                }
+            }
+            catch (Exception) { }
+            SendJson(req.Raw, 200, D("ok", true, "ramTotalGB", totalGb, "ramAvailGB", availGb, "ramUsedPct", loadPct));
+        }
+
+        private string ReadLogTail(string path, int maxBytes)
+        {
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    long len = fs.Length;
+                    bool cut = len > maxBytes;
+                    if (cut) fs.Seek(len - maxBytes, SeekOrigin.Begin);
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8, true))
+                    {
+                        string text = sr.ReadToEnd();
+                        if (cut) text = "……（仅保留末尾 " + (maxBytes / 1024) + " KB）\r\n" + text;
+                        return text;
+                    }
+                }
+            }
+            catch (Exception ex) { return "（读取失败：" + ex.Message + "）"; }
+        }
+
+        private string BuildLogBundleText(out int fileCount)
+        {
+            string logsDir = Path.Combine(appDir, "logs");
+            List<string> files = new List<string>();
+            try
+            {
+                if (Directory.Exists(logsDir))
+                {
+                    foreach (string f in Directory.GetFiles(logsDir))
+                    {
+                        string ext = Path.GetExtension(f);
+                        if (string.Equals(ext, ".log", StringComparison.OrdinalIgnoreCase)) files.Add(f);
+                    }
+                    files.Sort(StringComparer.OrdinalIgnoreCase);
+                }
+            }
+            catch (Exception) { }
+            StringBuilder sb = new StringBuilder();
+            sb.AppendLine("OffLineAI 日志");
+            sb.AppendLine("版本：v" + AppInfo.Version + " · " + AppInfo.EditionName);
+            sb.AppendLine("生成时间：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("应用目录：" + appDir);
+            foreach (string f in files)
+            {
+                try
+                {
+                    FileInfo fi = new FileInfo(f);
+                    sb.AppendLine();
+                    sb.AppendLine("===== " + fi.Name + "（" + fi.Length + " 字节，" + fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm:ss") + "） =====");
+                    sb.AppendLine(ReadLogTail(f, 512 * 1024));
+                }
+                catch (Exception ex) { sb.AppendLine("（读取 " + Path.GetFileName(f) + " 失败：" + ex.Message + "）"); }
+            }
+            if (files.Count == 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("（暂无日志文件）");
+            }
+            fileCount = files.Count;
+            return sb.ToString();
+        }
+
+        private void HandleLogsPreview(HttpReq req)
+        {
+            int fileCount;
+            string content = BuildLogBundleText(out fileCount);
+            SendJson(req.Raw, 200, D("ok", true, "content", content, "fileCount", fileCount));
+        }
+
+        private void HandleLogsExport(HttpReq req)
+        {
+            string logsDir = Path.Combine(appDir, "logs");
+            int fileCount;
+            string content = BuildLogBundleText(out fileCount);
+            string dir = "";
+            try { dir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory); } catch (Exception) { }
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = logsDir;
+            Directory.CreateDirectory(dir);
+            string baseName = "OffLineAI-日志-" + DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string target = Path.Combine(dir, baseName + ".txt");
+            int n = 2;
+            while (File.Exists(target)) { target = Path.Combine(dir, baseName + "-" + n + ".txt"); n++; }
+            File.WriteAllText(target, content, new UTF8Encoding(true));
+            lock (logExportLock) { lastLogExportPath = target; }
+            SendJson(req.Raw, 200, D("ok", true, "path", target, "fileName", Path.GetFileName(target), "dir", dir, "fileCount", fileCount));
+        }
+
+        private void HandleLogsReveal(HttpReq req)
+        {
+            string path;
+            lock (logExportLock) { path = lastLogExportPath; }
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) throw new HubException(400, "请先导出日志");
+            try
+            {
+                Process.Start("explorer.exe", "/select,\"" + path + "\"");
+            }
+            catch (Exception ex) { throw new HubException(500, "打开文件夹失败：" + ex.Message); }
+            SendJson(req.Raw, 200, D("ok", true));
+        }
+
+        private void HandleDefaultModelGet(HttpReq req)
+        {
+            string kind = "", id = "", source = "";
+            lock (panelLock)
+            {
+                string panelPath = Path.Combine(appDir, "panel.json");
+                if (File.Exists(panelPath))
+                {
+                    try
+                    {
+                        Dictionary<string, object> p = js.DeserializeObject(File.ReadAllText(panelPath, Encoding.UTF8)) as Dictionary<string, object>;
+                        if (p != null)
+                        {
+                            kind = ToStr(p.ContainsKey("kind") ? p["kind"] : null).Trim().ToLowerInvariant();
+                            id = ToStr(p.ContainsKey("id") ? p["id"] : null).Trim();
+                            if ((kind == "local" || kind == "cloud") && id.Length > 0) source = "panel";
+                            else { kind = ""; id = ""; }
+                        }
+                    }
+                    catch (Exception) { kind = ""; id = ""; }
+                }
+                if (source.Length == 0)
+                {
+                    try
+                    {
+                        string cp = Path.Combine(appDir, "config.json");
+                        if (File.Exists(cp))
+                        {
+                            Dictionary<string, object> cj = js.DeserializeObject(File.ReadAllText(cp, Encoding.UTF8)) as Dictionary<string, object>;
+                            string model = cj != null && cj.ContainsKey("model") ? ToStr(cj["model"]).Trim() : "";
+                            if (model.Length > 0)
+                            {
+                                kind = "local";
+                                id = Path.GetFileNameWithoutExtension(model);
+                                source = "config";
+                            }
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }
+            SendJson(req.Raw, 200, D("ok", true, "kind", kind, "id", id, "source", source));
+        }
+
+        private void HandleDefaultModelSave(HttpReq req)
+        {
+            Dictionary<string, object> body = ReadJsonBody(req);
+            string kind = ToStr(body.ContainsKey("kind") ? body["kind"] : null).Trim().ToLowerInvariant();
+            string id = ToStr(body.ContainsKey("id") ? body["id"] : null).Trim();
+            if (kind != "local" && kind != "cloud") throw new HubException(400, "模型类型无效");
+            if (id.Length == 0) throw new HubException(400, "请选择模型");
+            string canonicalId = "";
+            if (kind == "local")
+            {
+                Dictionary<string, object> info = BuildModelsInfo();
+                IEnumerable arr = info.ContainsKey("models") ? info["models"] as IEnumerable : null;
+                if (arr != null)
+                {
+                    foreach (object o in arr)
+                    {
+                        Dictionary<string, object> m = o as Dictionary<string, object>;
+                        if (m == null) continue;
+                        string mid = ToStr(m.ContainsKey("id") ? m["id"] : null);
+                        bool downloaded = m.ContainsKey("downloaded") && m["downloaded"] is bool && (bool)m["downloaded"];
+                        if (downloaded && string.Equals(mid, id, StringComparison.OrdinalIgnoreCase)) { canonicalId = mid; break; }
+                    }
+                }
+                if (canonicalId.Length == 0) throw new HubException(400, "所选离线模型尚未安装");
+            }
+            else
+            {
+                lock (cloudLock)
+                {
+                    foreach (Dictionary<string, object> p in LoadCloudUnlocked())
+                    {
+                        string pid = ToStr(p.ContainsKey("id") ? p["id"] : null);
+                        if (string.Equals(pid, id, StringComparison.OrdinalIgnoreCase)) { canonicalId = pid; break; }
+                    }
+                }
+                if (canonicalId.Length == 0) throw new HubException(400, "所选在线服务商不存在");
+            }
+            lock (panelLock)
+            {
+                Dictionary<string, object> outObj = new Dictionary<string, object>();
+                string panelPath = Path.Combine(appDir, "panel.json");
+                try
+                {
+                    if (File.Exists(panelPath))
+                    {
+                        Dictionary<string, object> old = js.DeserializeObject(File.ReadAllText(panelPath, Encoding.UTF8)) as Dictionary<string, object>;
+                        if (old != null) outObj = old;
+                    }
+                }
+                catch (Exception) { }
+                outObj.Remove("openWeb");
+                outObj["kind"] = kind;
+                outObj["id"] = canonicalId;
+                string tmp = panelPath + ".tmp";
+                File.WriteAllText(tmp, js.Serialize(outObj), new UTF8Encoding(false));
+                if (File.Exists(panelPath)) File.Delete(panelPath);
+                File.Move(tmp, panelPath);
+            }
+            SendJson(req.Raw, 200, D("ok", true, "kind", kind, "id", canonicalId));
         }
 
         private string SysCachePath()
@@ -875,10 +1583,7 @@ namespace PocketAI
                     fs.Flush();
                 }
                 if (received != req.ContentLength) throw new HubException(400, "上传未完成，请重试");
-                if (magicLen < 4 || magic[0] != 0x47 || magic[1] != 0x47 || magic[2] != 0x55 || magic[3] != 0x46)
-                {
-                    throw new HubException(400, "不是有效的 GGUF 模型文件");
-                }
+                ValidateGgufFile(tmp);
                 if (File.Exists(target)) File.Delete(target);
                 File.Move(tmp, target);
                 string id = Path.GetFileNameWithoutExtension(target);
@@ -889,6 +1594,194 @@ namespace PocketAI
                 try { if (File.Exists(tmp)) File.Delete(tmp); } catch (Exception) { }
                 throw;
             }
+        }
+
+        /* ---------------- GGUF 文件头校验 ---------------- */
+
+        private const long MIN_GGUF_BYTES = 1024L * 1024L;
+        private const long MAX_GGUF_TENSORS = 500000L;
+        private const long MAX_GGUF_META = 200000L;
+        private const long MAX_GGUF_KEY_BYTES = 1024L * 1024L;
+
+        private sealed class GgufCursor
+        {
+            private readonly Stream stream;
+            private readonly long size;
+
+            public GgufCursor(Stream stream, long size)
+            {
+                this.stream = stream;
+                this.size = size;
+            }
+
+            public long Position { get { return stream.Position; } }
+
+            public long Remaining { get { return size - stream.Position; } }
+
+            public int ReadByteExact()
+            {
+                int b = stream.ReadByte();
+                if (b < 0) throw new EndOfStreamException();
+                return b;
+            }
+
+            public byte[] ReadBytesExact(int count)
+            {
+                if (count < 0 || count > size - stream.Position) throw new EndOfStreamException();
+                byte[] buffer = new byte[count];
+                int read = 0;
+                while (read < count)
+                {
+                    int n = stream.Read(buffer, read, count - read);
+                    if (n <= 0) throw new EndOfStreamException();
+                    read += n;
+                }
+                return buffer;
+            }
+
+            public long ReadU32()
+            {
+                uint value = (uint)ReadByteExact();
+                value |= ((uint)ReadByteExact()) << 8;
+                value |= ((uint)ReadByteExact()) << 16;
+                value |= ((uint)ReadByteExact()) << 24;
+                return (long)value;
+            }
+
+            public long ReadU64()
+            {
+                long lo = ReadU32();
+                long hi = ReadU32();
+                if (hi > 0x7fffffffL) throw new IOException("uint64 too large");
+                return (hi * 4294967296L) + lo;
+            }
+
+            public void Skip(long count)
+            {
+                if (count < 0 || count > size - stream.Position) throw new EndOfStreamException();
+                stream.Seek(count, SeekOrigin.Current);
+            }
+        }
+
+        private static void ValidateGgufFile(string path)
+        {
+            long size = new FileInfo(path).Length;
+            if (size < MIN_GGUF_BYTES)
+            {
+                throw new HubException(400, "不是有效的 GGUF 模型文件：文件过小，可能未下载完整");
+            }
+            try
+            {
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536))
+                {
+                    GgufCursor cur = new GgufCursor(fs, size);
+                    byte[] magic = cur.ReadBytesExact(4);
+                    if (magic[0] != 0x47 || magic[1] != 0x47 || magic[2] != 0x55 || magic[3] != 0x46)
+                    {
+                        throw new HubException(400, "不是有效的 GGUF 模型文件：缺少 GGUF 文件头");
+                    }
+                    long version = cur.ReadU32();
+                    if (version != 2 && version != 3)
+                    {
+                        throw new HubException(400, "不是有效的 GGUF 模型文件：GGUF 版本不受支持");
+                    }
+                    long tensorCount = cur.ReadU64();
+                    long metaCount = cur.ReadU64();
+                    if (tensorCount <= 0) throw new HubException(400, "不是有效的 GGUF 模型文件：不包含模型张量");
+                    if (tensorCount > MAX_GGUF_TENSORS || metaCount < 0 || metaCount > MAX_GGUF_META)
+                    {
+                        throw new HubException(400, "不是有效的 GGUF 模型文件：文件头数据异常");
+                    }
+                    long alignment = 0;
+                    for (long i = 0; i < metaCount; i++)
+                    {
+                        long keyLen = cur.ReadU64();
+                        if (keyLen <= 0 || keyLen > MAX_GGUF_KEY_BYTES) throw new HubException(400, "不是有效的 GGUF 模型文件：元数据损坏");
+                        string key = Encoding.UTF8.GetString(cur.ReadBytesExact((int)keyLen));
+                        long type = cur.ReadU32();
+                        if ((type == 4 || type == 10) && key == "general.alignment")
+                        {
+                            alignment = (type == 4) ? cur.ReadU32() : cur.ReadU64();
+                        }
+                        else
+                        {
+                            SkipGgufValue(cur, type, 0);
+                        }
+                    }
+                    long maxTensorOffset = 0;
+                    for (long i = 0; i < tensorCount; i++)
+                    {
+                        long nameLen = cur.ReadU64();
+                        if (nameLen <= 0 || nameLen > MAX_GGUF_KEY_BYTES) throw new HubException(400, "不是有效的 GGUF 模型文件：张量信息损坏");
+                        cur.Skip(nameLen);
+                        long nDims = cur.ReadU32();
+                        if (nDims <= 0 || nDims > 8) throw new HubException(400, "不是有效的 GGUF 模型文件：张量维度异常");
+                        for (long d = 0; d < nDims; d++) cur.ReadU64();
+                        cur.ReadU32();
+                        long offset = cur.ReadU64();
+                        if (offset > maxTensorOffset) maxTensorOffset = offset;
+                    }
+                    long headerEnd = cur.Position;
+                    if (headerEnd <= 0 || headerEnd >= size) throw new HubException(400, "不是有效的 GGUF 模型文件：文件头不完整");
+                    if (alignment < 1 || alignment > 65536 || (alignment & (alignment - 1)) != 0) alignment = 32;
+                    long dataStart = ((headerEnd + alignment - 1) / alignment) * alignment;
+                    if (dataStart >= size) throw new HubException(400, "不是有效的 GGUF 模型文件：缺少模型数据");
+                    if (maxTensorOffset >= size - dataStart) throw new HubException(400, "不是有效的 GGUF 模型文件：模型数据不完整");
+                }
+            }
+            catch (HubException)
+            {
+                throw;
+            }
+            catch (EndOfStreamException)
+            {
+                throw new HubException(400, "不是有效的 GGUF 模型文件：文件头不完整");
+            }
+            catch (Exception)
+            {
+                throw new HubException(400, "不是有效的 GGUF 模型文件");
+            }
+        }
+
+        private static void SkipGgufBytes(GgufCursor cur, long count)
+        {
+            cur.Skip(count);
+        }
+
+        private static void SkipGgufValue(GgufCursor cur, long type, int depth)
+        {
+            if (depth > 8) throw new IOException("array nesting too deep");
+            if (type == 0 || type == 1 || type == 7) { cur.Skip(1); return; }
+            if (type == 2 || type == 3) { cur.Skip(2); return; }
+            if (type == 4 || type == 5 || type == 6) { cur.Skip(4); return; }
+            if (type == 10 || type == 11 || type == 12) { cur.Skip(8); return; }
+            if (type == 8)
+            {
+                long len = cur.ReadU64();
+                cur.Skip(len);
+                return;
+            }
+            if (type == 9)
+            {
+                long elemType = cur.ReadU32();
+                long count = cur.ReadU64();
+                long elemSize = 0;
+                if (elemType == 0 || elemType == 1 || elemType == 7) elemSize = 1;
+                else if (elemType == 2 || elemType == 3) elemSize = 2;
+                else if (elemType == 4 || elemType == 5 || elemType == 6) elemSize = 4;
+                else if (elemType == 10 || elemType == 11 || elemType == 12) elemSize = 8;
+                if (elemSize > 0)
+                {
+                    if (count > cur.Remaining / elemSize) throw new EndOfStreamException();
+                    cur.Skip(count * elemSize);
+                    return;
+                }
+                if (elemType != 8 && elemType != 9) throw new IOException("bad array type");
+                if (count > cur.Remaining / 8 + 1) throw new EndOfStreamException();
+                for (long i = 0; i < count; i++) SkipGgufValue(cur, elemType, depth + 1);
+                return;
+            }
+            throw new IOException("bad value type");
         }
 
         /* ---------------- 云端服务商 ---------------- */
